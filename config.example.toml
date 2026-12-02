@@ -1,0 +1,14 @@
+# bay-rules settings: the documented defaults. Put this machine's values in config.toml
+# beside this file (git-ignored); only the keys you set there replace these.
+# GSPRO_CONTEXT_CONFIG=<file> names a different override file (tests use it).
+# `python context_config.py` shows what is in effect.
+
+[paths]
+# The projected database of bay-capture. This service WRITES to it, but only to
+# its own context_* tables; it never changes what the projector wrote. Relative paths are
+# from the folder this file is in.
+db = "../bay-capture/mcp/gspro.sqlite"
+
+[service]
+# Seconds between looks for rounds whose projected data changed.
+poll_seconds = 2.0
