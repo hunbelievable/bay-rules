@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 
 import events
 import geometry
+import handicap
 import pace
 import scorecard
 import stats
@@ -179,6 +180,37 @@ CREATE TABLE IF NOT EXISTS context_turn_order (
     PRIMARY KEY (round_uid, position)
 );
 
+-- Handicap strokes (pops) and net scores, individual play only. hcp is GSPro's own number for the player (a golfer
+-- receiving 8 strokes is -8); source says where the player's pops come from: their saved profile or only GSPro's
+-- log. pops: strokes taken on the hole (negative for a plus handicap), for every hole of the round, ahead of play
+-- too; gspro_pops: what GSPro's log said for the hole, once played (it wins over the profile's number);
+-- net: strokes less pops, only for a finished hole. gspro_counts: GSPro has logged handicap strokes in this
+-- round, the only sign that its own handicap scoring is on.
+CREATE TABLE IF NOT EXISTS context_handicaps (
+    round_uid TEXT NOT NULL,
+    player INTEGER NOT NULL,
+    hcp INTEGER,
+    source TEXT,
+    net_strokes INTEGER,
+    net_to_par INTEGER,
+    net_holes INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (round_uid, player)
+);
+CREATE TABLE IF NOT EXISTS context_pops (
+    round_uid TEXT NOT NULL,
+    player INTEGER NOT NULL,
+    hole INTEGER NOT NULL,
+    pops INTEGER,
+    gspro_pops INTEGER,
+    source TEXT,
+    net INTEGER,
+    PRIMARY KEY (round_uid, player, hole)
+);
+CREATE TABLE IF NOT EXISTS context_round_handicap (
+    round_uid TEXT PRIMARY KEY,
+    gspro_counts INTEGER NOT NULL
+);
+
 -- Where each shot's ball came to rest, from GSPro's own record of it (the log only says what it first
 -- bounced on). A shot with no matching record has no row. Keyed by shot UUID.
 CREATE TABLE IF NOT EXISTS context_shot_lies (
@@ -215,7 +247,7 @@ DERIVED = ("context_scorecard", "context_totals", "context_skins", "context_hole
            "context_round_stats", "context_player_stats", "context_ctp", "context_proximity",
            "context_round_course", "context_holes", "context_teams", "context_team_scores", "context_team_skins",
            "context_balls_used", "context_turn", "context_turn_order", "context_pace", "context_shot_lies",
-           "context_rounds")
+           "context_handicaps", "context_pops", "context_round_handicap", "context_rounds")
 
 
 # Bump it whenever a rule changes what is stored: every round is then recomputed on the next pass, which
@@ -226,7 +258,8 @@ DERIVED = ("context_scorecard", "context_totals", "context_skins", "context_hole
 #   4 each round's tee box and pin day are stored (what the hole map and the per-shot view read)
 #   5 the turn takes par from the course version when the round has no holes of its own
 #   6 where each shot came to rest is stored
-RULES_VERSION = 6
+#   7 handicap strokes (pops) and net scores are stored
+RULES_VERSION = 7
 
 
 def _migrate(conn):
@@ -264,6 +297,17 @@ def settings_signature(cur):
         return (0,)
 
 
+def handicap_signature(cur, rid):
+    """GSPro's handicap strokes for the round, and the profile snapshots (a new one can change the handicaps)."""
+    try:
+        return tuple(cur.execute(
+            "SELECT (SELECT COUNT(*) FROM hole_pops WHERE round_id=?), (SELECT COALESCE(MAX(id),0) FROM hole_pops "
+            "WHERE round_id=?), (SELECT COALESCE(MAX(file_id),0) FROM gspro_profiles), "
+            "(SELECT COUNT(*) FROM gspro_profiles)", (rid, rid)).fetchone())
+    except Exception:
+        return (0, 0, 0, 0)
+
+
 def prompts_signature(cur, rid):
     """A hazard or scramble dialog opening or closing is an event, though no shot changes."""
     try:
@@ -286,6 +330,7 @@ def signature(cur, rid):
         one("SELECT COALESCE(course_version,'') FROM rounds WHERE round_id=?"),
         settings_signature(cur),
         prompts_signature(cur, rid),
+        handicap_signature(cur, rid),
         gspro_signature(cur, rid),
         one("SELECT COUNT(*), COALESCE(MAX(id),0), COALESCE(SUM(conceded),0), COALESCE(SUM(concede_score),0) "
             "FROM hole_events WHERE round_id=?"),
@@ -305,7 +350,7 @@ def course_facts(cur, rid):
             "pin_day": turn.pin_day(cur, rid, geo, last) if last is not None else None}
 
 
-def _write(conn, uid, card, st, tn, pc, rc, lies, sig):
+def _write(conn, uid, card, st, tn, pc, rc, lies, hc, sig):
     c = conn.cursor()
     for t in DERIVED[:-1]:
         c.execute("DELETE FROM %s WHERE round_uid=?" % t, (uid,))
@@ -318,6 +363,15 @@ def _write(conn, uid, card, st, tn, pc, rc, lies, sig):
     for p, t in card["totals"].items():
         c.execute("INSERT INTO context_totals (round_uid, player, holes_finished, strokes, to_par) "
                   "VALUES (?,?,?,?,?)", (uid, p, t["holes_finished"], t["strokes"], t["to_par"]))
+    c.execute("INSERT INTO context_round_handicap (round_uid, gspro_counts) VALUES (?,?)",
+              (uid, int(hc["gspro_counts"])))
+    for p, e in hc["players"].items():
+        c.execute("INSERT INTO context_handicaps (round_uid, player, hcp, source, net_strokes, net_to_par, net_holes) "
+                  "VALUES (?,?,?,?,?,?,?)", (uid, p, e["hcp"], e["source"], e["net_strokes"], e["net_to_par"],
+                                             e["net_holes"]))
+        for h, v in e["holes"].items():
+            c.execute("INSERT INTO context_pops (round_uid, player, hole, pops, gspro_pops, source, net) "
+                      "VALUES (?,?,?,?,?,?,?)", (uid, p, h, v["pops"], v["gspro_pops"], v["source"], v["net"]))
     c.execute("INSERT INTO context_round_course (round_uid, tee_box, pin_day) VALUES (?,?,?)",
               (uid, rc["tee_box"], rc["pin_day"]))
     for h, par in card["pars"].items():
@@ -403,7 +457,7 @@ def refresh(conn, force=False):
         ended = cur.execute("SELECT ended_at FROM rounds WHERE round_id=?", (rid,)).fetchone()[0]
         tn = None if ended else turn.live(cur, rid, card)      # nobody is up once the round has ended
         _write(conn, uid, card, stats.compute(cur, rid, card), tn, pace.compute(cur, rid, card["players"]),
-               course_facts(cur, rid), turn.resting_lies(cur, rid), sig)
+               course_facts(cur, rid), turn.resting_lies(cur, rid), handicap.compute(cur, rid, card), sig)
         events.for_round(conn, rid, uid, card, tn)
         conn.commit()
         done += 1
