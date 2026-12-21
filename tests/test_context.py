@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -23,6 +24,7 @@ os.environ["GSPRO_CONTEXT_CONFIG"] = str(Path(__file__).parent / "no_such_overri
 
 import derive  # noqa: E402
 import events  # noqa: E402
+import names  # noqa: E402
 import pace  # noqa: E402
 import scorecard  # noqa: E402
 import stats  # noqa: E402
@@ -61,6 +63,21 @@ def connect(db):
     conn = sqlite3.connect(db)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+class Stats(unittest.TestCase):
+    def test_a_shot_by_a_player_the_card_does_not_list_yet_is_left_out(self):
+        # 2026-12-18: the first tee shot was stored before the card listed its player; KeyError 0 ended the service
+        conn = connect(DBS["two_player_nine"])
+        cur = conn.cursor()
+        rid = cur.execute("SELECT round_id FROM rounds ORDER BY round_id LIMIT 1").fetchone()[0]
+        card = scorecard.compute(cur, rid)
+        gone = card["players"][0]
+        with mock.patch.object(stats, "_gspro_shots", return_value=[]):   # no GSPro record: the stored shots answer
+            out = stats.compute(cur, rid, card | {"players": [p for p in card["players"] if p != gone]})
+        self.assertNotIn(gone, out["fir"])
+        self.assertNotIn(gone, out["gir"])
+        conn.close()
 
 
 class Events(unittest.TestCase):
@@ -146,7 +163,7 @@ class Events(unittest.TestCase):
         self.assertEqual(self.count(conn, "turn.changed"), 1)
         self.assertEqual(self.count(conn, "round.ended"), 0)
         turn_event = conn.execute("SELECT data FROM context_events WHERE kind='turn.changed'").fetchone()[0]
-        self.assertEqual(set(json.loads(turn_event)), {"hole", "player", "rotation", "on_tee", "shot_number"})
+        self.assertEqual(set(json.loads(turn_event)), {"hole", "player", "rotation", "on_tee", "shot_number", "source", "penalty"})
         conn.close()
 
     def test_a_vanished_round_keeps_its_history(self):
@@ -372,6 +389,30 @@ class Derived(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM %s" % t).fetchone()[0], 0)
         conn.close()
 
+    def test_a_later_shot_on_the_course_leaves_the_earlier_round_alone(self):
+        """back_to_back is two rounds on one course. Every record GSPro wrote for the second used to count
+        for the first as well, so each live shot recomputed every round ever played there."""
+        db = self.fresh("back_to_back")
+        conn = connect(db)
+        derive.refresh(conn)
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(gspro_shots)")]
+        one = dict(conn.execute("SELECT * FROM gspro_shots ORDER BY captured_at DESC LIMIT 1").fetchone())
+        one.update(shot_id="one-more", captured_at="2100-01-01T00:00:00+00:00")
+        conn.execute("INSERT INTO gspro_shots (%s) VALUES (%s)" % (",".join(cols), ",".join("?" * len(cols))),
+                     [one[c] for c in cols])
+        conn.commit()
+        self.assertEqual(derive.refresh(conn), (1, 0))        # the later round only
+        conn.close()
+
+    def test_a_pass_can_look_at_some_rounds_only(self):
+        db = self.fresh("back_to_back")
+        conn = connect(db)
+        ids = [r[0] for r in conn.execute("SELECT round_id FROM rounds ORDER BY started_at")]
+        self.assertEqual(derive.refresh(conn, only=ids[1:]), (1, 0))
+        self.assertEqual(derive.refresh(conn, only=ids[1:]), (0, 0))
+        self.assertEqual(derive.refresh(conn), (1, 0))        # the other was still to do, and nothing was dropped
+        conn.close()
+
     def test_projected_tables_are_never_written(self):
         db = self.fresh("scramble")
         conn = connect(db)
@@ -381,6 +422,44 @@ class Derived(unittest.TestCase):
         before = snap()
         derive.refresh(conn, force=True)
         self.assertEqual(snap(), before)
+        conn.close()
+
+
+def rounds_db(starts, shots):
+    """A bare database: rounds {id: start} and the shots [(round id, time)] in the order they were taken."""
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE rounds (round_id INTEGER, started_at TEXT)")
+    conn.execute("CREATE TABLE shots (id INTEGER PRIMARY KEY, round_id INTEGER, created_at TEXT)")
+    conn.executemany("INSERT INTO rounds VALUES (?,?)", starts.items())
+    conn.executemany("INSERT INTO shots (round_id, created_at) VALUES (?,?)", shots)
+    return conn
+
+
+def at(hour, minute=0):
+    return "2026-01-01T%02d:%02d:00+00:00" % (hour, minute)
+
+
+class RecordsEnd(unittest.TestCase):
+    def test_it_is_the_next_rounds_start_unless_the_round_went_on(self):
+        conn = rounds_db({1: at(9), 2: at(12), 3: at(13)}, [(1, at(10)), (2, at(14)), (3, at(13, 5))])
+        cur = conn.cursor()
+        self.assertEqual(names.records_end(cur, 1), at(12))
+        self.assertEqual(names.records_end(cur, 2), at(14, 10))        # played on after round 3 had started
+        self.assertEqual(names.records_end(cur, 3), names.OPEN)        # nothing later: no limit
+        conn.close()
+
+
+class Due(unittest.TestCase):
+    def test_the_rounds_in_play_every_pass_and_the_rest_in_turn(self):
+        conn = rounds_db({n: at(n) for n in range(1, 11)}, [(2, at(2))])     # round 2 was resumed
+        cur = conn.cursor()
+        seen, position = set(), 0
+        for _ in range(3):
+            look, position = derive.due(cur, position, 2)
+            self.assertEqual(look[:4], [2, 8, 9, 10])         # oldest first
+            seen.update(look)
+        self.assertEqual(seen, set(range(1, 11)))
+        self.assertEqual(derive.due(cur, position, 2)[0], derive.due(cur, 0, 2)[0])        # and round again
         conn.close()
 
 

@@ -15,6 +15,10 @@ to pin, putts, longest drive, sand saves, proximity, pace of play, and whose tur
 next, from how far"). Each piece was checked against the code it replaces, on that repo's fixtures.
 The dashboard API and the MCP server in bay-capture read these tables and no longer compute any of it.
 
+**The live turn** (player, hole, stroke) and penalties waiting on relief come from GSPro's own event stream, the
+Streamer API of GSPro 4.2.2 and later, while it can be relied on (`feed.py` says when). With an older GSPro, or when
+the stream drops or falls behind, the turn is worked out from the log. Scores and history always come from the log.
+
 **Setting up:** with an AI agent, following [SETUP.md](../bay-capture/SETUP.md) in bay-capture.
 
 ## Run it

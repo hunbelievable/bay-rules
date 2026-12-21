@@ -192,12 +192,12 @@ class Pieces(unittest.TestCase):
         conn.row_factory = sqlite3.Row
         conn.executescript("""
             CREATE TABLE rounds (round_id INTEGER, course TEXT, started_at TEXT);
-            CREATE TABLE shots (round_id INTEGER, fired_at TEXT);
+            CREATE TABLE shots (round_id INTEGER, fired_at TEXT, created_at TEXT);
             CREATE TABLE ball_placements (id INTEGER PRIMARY KEY, round_id INTEGER, x REAL, y REAL, z REAL);
             CREATE TABLE gspro_shots (course_key TEXT, starting_surface INTEGER, start_x REAL, start_z REAL,
                                       captured_at TEXT);
             INSERT INTO rounds VALUES (1, 'C', '2026-01-01');
-            INSERT INTO shots VALUES (1, '2026-01-01T01:00:00');""")
+            INSERT INTO shots VALUES (1, '2026-01-01T01:00:00', '2026-01-01T01:00:00');""")
         for x, z in placements:
             conn.execute("INSERT INTO ball_placements (round_id, x, y, z) VALUES (1, ?, 0, ?)", (x, z))
         for x, z in starts:
