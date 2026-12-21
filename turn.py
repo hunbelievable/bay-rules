@@ -147,8 +147,8 @@ def tee_box(cur, rid, geo):
     try:
         starts = cur.execute(
             "SELECT start_x, start_z FROM gspro_shots WHERE lower(course_key) = lower(?) "
-            "AND starting_surface = 18 AND captured_at >= ? ORDER BY captured_at",
-            (row["course"], row["started_at"])).fetchall() if row else []
+            "AND starting_surface = 18 AND captured_at >= ? AND captured_at < ? ORDER BY captured_at",
+            (row["course"], row["started_at"], names_mod.records_end(cur, rid))).fetchall() if row else []
     except Exception:
         starts = []
     for sx, sz in starts:
@@ -408,10 +408,10 @@ def lie_of(cur, rid, course, shot):
     try:
         row = cur.execute(
             "SELECT ending_surface FROM gspro_shots WHERE lower(course_key) = lower(?) "
-            "AND hole = ? AND player_name = ? AND abs(ball_speed - ?) <= 0.05 "
+            "AND hole = ? AND player_name = ? AND abs(ball_speed - ?) <= 0.05 AND captured_at < ? "
             # a conceded putt is recorded as a gimme; prefer a normal record if both exist
             "ORDER BY is_gimme, captured_at DESC, hole_shot DESC LIMIT 1",
-            (course, shot["hole"], name, shot["launch_speed"])).fetchone()
+            (course, shot["hole"], name, shot["launch_speed"], names_mod.records_end(cur, rid))).fetchone()
     except Exception:
         return None
     return SURFACE_CODES.get(row["ending_surface"]) if row else None

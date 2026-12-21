@@ -1,6 +1,6 @@
 """bay-rules: keep the derived tables (scorecards, totals) current.
 
-    python context_service.py              # run, looking for changes every few seconds
+    python context_service.py              # run: the rounds in play every half second, older ones a few at a time
     python context_service.py --once       # catch up and exit
     python context_service.py --rebuild    # recompute every round now, then exit
 
@@ -30,14 +30,19 @@ def main(argv):
     db = cfg.path("paths.db")
     conn = connect(db)
     print("[context] database %s" % db)
+    position, caught_up = 0, False
     while True:
         try:
-            done, gone = derive.refresh(conn, force=rebuild)
+            only = None             # the first pass looks at every round, oldest first, to catch up
+            if caught_up:
+                only, position = derive.due(conn.cursor(), position, cfg.get("service.sweep_rounds"))
+            done, gone = derive.refresh(conn, force=rebuild, only=only)
         except sqlite3.OperationalError as e:      # locked while the projector catches up
             print("[context] %s -- trying again" % e)
             conn.rollback()
             done = gone = 0
         else:
+            caught_up = True
             if done or gone:
                 print("[context] recomputed %d round(s), dropped %d" % (done, gone))
         if once or rebuild:

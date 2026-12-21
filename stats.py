@@ -151,8 +151,8 @@ def compute(cur, rid, card):
                       ROW_NUMBER() OVER (PARTITION BY player, hole ORDER BY id) AS shot_num
                FROM shots WHERE round_id = ?""", (rid,)):
         p, h, par = r["player"], r["hole"], pars.get(r["hole"])
-        if par is None or p in covered:
-            continue        # GSPro's records already answered GIR and FIR for this player
+        if par is None or p in covered or p not in gir_holes:
+            continue        # answered by GSPro's records, or a shot stored before the scorecard lists its player
         if r["on_green"] and not r["putt"] and r["shot_num"] <= par - 2:
             gir_holes[p].add(h)
         if r["shot_num"] == 1 and par in (4, 5):

@@ -13,11 +13,14 @@ needs patching by hand: fix the rule, run `python context_service.py --rebuild`.
 Only context_* tables are written. The projected tables are read, never changed.
 """
 import json
+import sqlite3
 from datetime import datetime, timezone
 
 import events
+import feed
 import geometry
 import handicap
+import names
 import pace
 import scorecard
 import stats
@@ -170,7 +173,10 @@ CREATE TABLE IF NOT EXISTS context_turn (
     shot_number INTEGER,
     to_par INTEGER,
     next_up_player INTEGER,
-    next_up_hole INTEGER
+    next_up_hole INTEGER,
+    source TEXT NOT NULL DEFAULT 'log',
+    penalty TEXT,
+    penalty_since REAL
 );
 CREATE TABLE IF NOT EXISTS context_turn_order (
     round_uid TEXT NOT NULL,
@@ -259,19 +265,28 @@ DERIVED = ("context_scorecard", "context_totals", "context_skins", "context_hole
 #   5 the turn takes par from the course version when the round has no holes of its own
 #   6 where each shot came to rest is stored
 #   7 handicap strokes (pops) and net scores are stored
-RULES_VERSION = 7
+#  11 a round reads GSPro's shot records only up to names.records_end, not every later one on its course
+#  13 the live turn's player, hole and stroke come from GSPro's event stream while it can be relied on
+#     (feed.py), and an open penalty there makes the penalized player the one up; turn.changed is
+#     corrected when a later answer differs; penalty events from the stream
+# (Numbers missing here were never released.)
+RULES_VERSION = 13
 
 
 def _migrate(conn):
-    """The one table whose columns were renamed: derived data, so drop it and let it be recomputed."""
+    """Tables whose columns changed: derived data, so drop them and let them be recomputed."""
     cols = {r[1] for r in conn.execute("PRAGMA table_info(context_proximity)")}
     if cols and "band_lo" in cols:
         conn.execute("DROP TABLE context_proximity")
         conn.execute("DELETE FROM context_rounds")
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(context_turn)")}
+    if cols and "source" not in cols:
+        conn.execute("DROP TABLE context_turn")
+        conn.execute("DELETE FROM context_rounds")
 
 
 def ensure_schema(conn):
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='context_proximity'").fetchone():
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name IN ('context_proximity', 'context_turn')").fetchone():
         _migrate(conn)
     conn.executescript(SCHEMA)
     events.ensure_schema(conn)      # permanent: not in DERIVED, never cleared, see events.py
@@ -279,12 +294,13 @@ def ensure_schema(conn):
 
 
 def gspro_signature(cur, rid):
-    """GSPro's own shot records (currentRound.dat) of this round's course since it started."""
+    """GSPro's own shot records (currentRound.dat) of this round's course, from its start to `records_end`."""
     try:
         return tuple(cur.execute(
             "SELECT COUNT(*), COALESCE(MAX(rowid),0) FROM gspro_shots WHERE lower(course_key) = "
             "lower((SELECT course FROM rounds WHERE round_id=?)) AND captured_at >= "
-            "(SELECT started_at FROM rounds WHERE round_id=?)", (rid, rid)).fetchone())
+            "(SELECT started_at FROM rounds WHERE round_id=?) AND captured_at < ?",
+            (rid, rid, names.records_end(cur, rid))).fetchone())
     except Exception:
         return (0, 0)
 
@@ -317,8 +333,8 @@ def prompts_signature(cur, rid):
         return (0, 0)
 
 
-def signature(cur, rid):
-    """A cheap fingerprint of everything scorecard.compute reads for this round."""
+def signature(cur, rid, facts=None):
+    """A cheap fingerprint of everything scorecard.compute reads for this round. `facts`: feed.latest()."""
     one = lambda sql: tuple(cur.execute(sql, (rid,)).fetchone())  # noqa: E731
     return json.dumps([
         RULES_VERSION,
@@ -338,6 +354,7 @@ def signature(cur, rid):
         one("SELECT COUNT(*), COALESCE(SUM(team),0) FROM round_teams WHERE round_id=?"),
         one("SELECT COUNT(*), COALESCE(SUM(par),0) FROM round_holes WHERE round_id=?"),
         one("SELECT COALESCE(ended_at,'') FROM rounds WHERE round_id=?"),
+        feed.signature(cur, rid, facts),
     ])
 
 
@@ -422,11 +439,13 @@ def _write(conn, uid, card, st, tn, pc, rc, lies, hc, sig):
         nu = tn.get("next_up") or {}
         c.execute("INSERT INTO context_turn (round_uid, hole, par, rotation, player, on_tee, on_green, tee_box, "
                   "pin_day, distance_m, distance_yd, flat_yd, elevation_yd, lie, shot_number, to_par, "
-                  "next_up_player, next_up_hole) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                  "next_up_player, next_up_hole, source, penalty, penalty_since) "
+                  "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                   (uid, tn["hole"], tn["par"], tn["rotation"], tn["player"]["player"], int(tn["on_tee"]),
                    int(tn["on_green"]), tn["tee_box"], tn["pin_day"], tn["distance_m"], tn["distance_yd"],
                    tn["flat_yd"], tn["elevation_yd"], tn["lie"], tn["shot_number"], tn["to_par"],
-                   nu.get("player"), nu.get("hole")))
+                   nu.get("player"), nu.get("hole"), tn.get("source", "log"),
+                   (tn.get("penalty") or {}).get("kind"), (tn.get("penalty") or {}).get("since")))
         for i, o in enumerate(tn["order"]):
             c.execute("INSERT INTO context_turn_order (round_uid, position, player, done) VALUES (?,?,?,?)",
                       (uid, i, o["player"], int(o["done"])))
@@ -437,9 +456,32 @@ def _write(conn, uid, card, st, tn, pc, rc, lies, hc, sig):
               (uid, sig, datetime.now(timezone.utc).isoformat()))
 
 
-def refresh(conn, force=False):
-    """Recompute every round whose projected data changed (all of them with force). Returns
-    (rounds recomputed, rounds dropped). `conn` needs row_factory sqlite3.Row."""
+LIVE = 3        # the newest rounds are looked at on every pass
+
+
+def due(cur, position, batch):
+    """What one pass of the service looks at: the rounds that can be in play (the newest LIVE and the one the
+    latest shot went to), then the next `batch` of the older ones, going round them from `position`. Looking at
+    every round takes over a second on a full database, which is too long to keep a live score waiting.
+    Returns (round ids, the next position)."""
+    try:
+        newest = [r[0] for r in cur.execute("SELECT round_id FROM rounds ORDER BY started_at DESC")]
+        shot = cur.execute("SELECT round_id FROM shots ORDER BY id DESC LIMIT 1").fetchone()
+    except sqlite3.OperationalError:
+        return [], 0        # the projector has not made its tables yet
+    live = newest[:LIVE]
+    if shot and shot[0] in newest and shot[0] not in live:
+        live.append(shot[0])
+    older = [r for r in newest if r not in live]
+    if position >= len(older):
+        position = 0
+    return live[::-1] + older[position:position + batch], position + batch
+
+
+def refresh(conn, force=False, only=None):
+    """Recompute every round whose projected data changed (all of them with force), looking at the round ids in
+    `only`, in that order, or at all of them. Returns (rounds recomputed, rounds dropped). `conn` needs
+    row_factory sqlite3.Row."""
     cur = conn.cursor()
     ensure_schema(conn)
     have_ids = cur.execute("SELECT 1 FROM sqlite_master WHERE name='uid_index'").fetchone()
@@ -448,17 +490,26 @@ def refresh(conn, force=False):
     ).fetchall() if have_ids else []
     stored = {r["round_uid"]: r["signature"] for r in cur.execute("SELECT round_uid, signature FROM context_rounds")}
 
+    if only is None:
+        look_at = rounds
+    else:
+        uids = {r[0]: r[1] for r in rounds}
+        look_at = [(rid, uids[rid]) for rid in only if rid in uids]
+
     done = 0
-    for rid, uid in rounds:
-        sig = signature(cur, rid)
+    facts = feed.latest(cur)
+    for rid, uid in look_at:
+        sig = signature(cur, rid, facts)
         if not force and stored.get(uid) == sig:
             continue
         card = scorecard.compute(cur, rid)
         ended = cur.execute("SELECT ended_at FROM rounds WHERE round_id=?", (rid,)).fetchone()[0]
         tn = None if ended else turn.live(cur, rid, card)      # nobody is up once the round has ended
+        if not ended:
+            tn = feed.apply(cur, rid, card, tn, feed.live(cur, rid, facts))
         _write(conn, uid, card, stats.compute(cur, rid, card), tn, pace.compute(cur, rid, card["players"]),
                course_facts(cur, rid), turn.resting_lies(cur, rid), handicap.compute(cur, rid, card), sig)
-        events.for_round(conn, rid, uid, card, tn)
+        events.for_round(conn, rid, uid, card, tn, feed.penalties(cur, rid))
         conn.commit()
         done += 1
 

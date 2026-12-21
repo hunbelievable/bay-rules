@@ -10,5 +10,9 @@
 db = "../bay-capture/mcp/gspro.sqlite"
 
 [service]
-# Seconds between looks for rounds whose projected data changed.
-poll_seconds = 2.0
+# Seconds between passes looking for rounds whose projected data changed. Every pass looks at the rounds that
+# can be in play, so this is how soon a live score is noticed.
+poll_seconds = 0.5
+# Older rounds looked at on each pass, in turn, so all of them are covered every few passes. Each costs about
+# 3 ms: raise it to notice changes to old rounds sooner, at more CPU.
+sweep_rounds = 10
