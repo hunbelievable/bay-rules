@@ -36,7 +36,8 @@ ROTATION_STYLES = {0: "classic", 1: "play_out", 2: "putt_out"}
 
 # GSPro's surface codes in currentRound.dat, decoded by cross-checking its StartingSurface against the
 # log's "Penalty Surface TVGxxx" lines, putts and hole-outs. Unknown codes deliberately show nothing.
-SURFACE_CODES = {1: "Rough", 2: "Fairway", 3: "Deep Rough", 5: "Green", 11: "Sand", 12: "Fringe", 18: "Tee"}
+# 12 is the semi rough: the shot JSON names it "semirough", and it lies the length of a hole, not just round greens.
+SURFACE_CODES = {1: "Rough", 2: "Fairway", 3: "Deep Rough", 5: "Green", 11: "Sand", 12: "Semi Rough", 18: "Tee"}
 TEE_SURFACE = 18
 
 
@@ -94,29 +95,36 @@ def rotation_of(cur, rid, sid=None):
     """How turns rotate: "scramble", "classic", "putt_out" or "play_out". Scramble comes from team
     records; otherwise GSPro's RotationStyle from the latest Settings.vgs saved before the turn in
     question (GSPro rewrites it when the setting is changed mid-round): the shot after `sid`, or now
-    while the round is live; failing that, play itself: a player hitting again after someone else
-    mid-hole only happens in Classic. Defaults to play out hole."""
+    while the round is live. Only changed contents are captured, so that snapshot may be weeks old
+    and still be what GSPro is using. Play itself is the check on it: a player hitting again after
+    someone else mid-hole only happens in Classic, which overrides a play-out setting saved more than
+    6 hours before the round. Before anyone has hit, the snapshot alone decides. With no snapshot, play
+    decides; the default is play out hole."""
     if cur.execute("SELECT 1 FROM round_teams WHERE round_id = ?", (rid,)).fetchone():
         return "scramble"
-    first = cur.execute("SELECT MIN(fired_at) FROM shots WHERE round_id = ?", (rid,)).fetchone()[0]
-    if first:
-        earliest = (datetime.fromisoformat(first) - timedelta(hours=6)).isoformat()
-        at = None
-        if sid is not None:
-            nxt = cur.execute("SELECT fired_at FROM shots WHERE round_id = ? AND id > ? "
-                              "AND fired_at IS NOT NULL ORDER BY id LIMIT 1", (rid, sid)).fetchone()
-            at = nxt[0] if nxt else None
-        if at is None:
-            ended = cur.execute("SELECT ended_at FROM rounds WHERE round_id = ?", (rid,)).fetchone()
-            at = ended[0] if ended and ended[0] else datetime.now(timezone.utc).isoformat()
-        try:
-            row = cur.execute(
-                "SELECT rotation_style FROM gspro_settings WHERE file_mtime <= ? AND file_mtime >= ? "
-                "ORDER BY file_mtime DESC LIMIT 1", (at, earliest)).fetchone()
-        except Exception:
-            row = None      # gspro_settings does not exist until the projector has run
-        if row and row[0] in ROTATION_STYLES:
-            return ROTATION_STYLES[row[0]]
+    setting = None
+    # Before the round's first shot the setting holds just the same, and play has nothing to say yet.
+    first = (cur.execute("SELECT MIN(fired_at) FROM shots WHERE round_id = ?", (rid,)).fetchone()[0]
+             or datetime.now(timezone.utc).isoformat())
+    recent = (datetime.fromisoformat(first) - timedelta(hours=6)).isoformat()
+    at = None
+    if sid is not None:
+        nxt = cur.execute("SELECT fired_at FROM shots WHERE round_id = ? AND id > ? "
+                          "AND fired_at IS NOT NULL ORDER BY id LIMIT 1", (rid, sid)).fetchone()
+        at = nxt[0] if nxt else None
+    if at is None:
+        ended = cur.execute("SELECT ended_at FROM rounds WHERE round_id = ?", (rid,)).fetchone()
+        at = ended[0] if ended and ended[0] else datetime.now(timezone.utc).isoformat()
+    try:
+        row = cur.execute(
+            "SELECT rotation_style, file_mtime FROM gspro_settings WHERE file_mtime <= ? "
+            "ORDER BY file_mtime DESC LIMIT 1", (at,)).fetchone()
+    except Exception:
+        row = None      # gspro_settings does not exist until the projector has run
+    if row and row[0] in ROTATION_STYLES:
+        setting = ROTATION_STYLES[row[0]]
+        if setting != "play_out" or row[1] >= recent:
+            return setting
     by_hole = {}
     for p, h in cur.execute("SELECT player, hole FROM shots WHERE round_id = ? "
                             "AND launch_speed IS NOT NULL ORDER BY id", (rid,)):
@@ -125,7 +133,7 @@ def rotation_of(cur, rid, sid=None):
         runs = [p for i, p in enumerate(seq) if i == 0 or seq[i - 1] != p]
         if len(runs) != len(set(runs)):
             return "classic"
-    return "play_out"
+    return setting or "play_out"
 
 
 # -- the course, as played ----------------------------------------------------------------------
@@ -160,18 +168,27 @@ def tee_box(cur, rid, geo):
 
 def find_active_pin(pins, pts, tol=0.5):
     """Which pin (Thursday-Sunday) GSPro is using: the one the most shots sit exactly distance_to_pin
-    away from. It is a GSPro setting, not the calendar day. None until a shot fits within tol metres."""
-    best = None
+    away from. It is a GSPro setting, not the calendar day. None until a shot fits within tol metres,
+    and None while two pins fit equally well: the days' pins sit a few metres apart and a shot only
+    fixes a distance, so early on a hole (one shot) the first listed pin, Thursday, used to win a
+    tie it had not earned."""
+    best, tied = None, False
     for p in pins:
         fits = sum(1 for x, z, d in pts if abs(math.hypot(x - p["x"], z - p["z"]) - d) <= tol)
-        if fits and (best is None or fits > best[0]):
-            best = (fits, p)
-    return best[1] if best else None
+        if not fits:
+            continue
+        if best is None or fits > best[0]:
+            best, tied = (fits, p), False
+        elif fits == best[0]:
+            tied = True
+    return best[1] if best and not tied else None
 
 
 def pin_day(cur, rid, geo, upto_id):
-    """The pin day GSPro uses for the round. It is one setting for every hole, so a hole nobody has hit
-    on yet takes the day located on the holes before it."""
+    """The pin day GSPro uses for the round, or None until the pins tell the days apart. It is one
+    setting for every hole, so a hole nobody has hit on yet takes the day located on the holes before
+    it. A hole whose shots fit two days equally says nothing; if the holes that do say something split
+    evenly between days the answer is None too, never a guess."""
     if not geo:
         return None
     days = {}
@@ -183,7 +200,11 @@ def pin_day(cur, rid, geo, upto_id):
         pin = find_active_pin(geo["pins"].get(h, []), pts)
         if pin:
             days[pin["day"]] = days.get(pin["day"], 0) + 1
-    return max(days, key=days.get) if days else None
+    if not days:
+        return None
+    top = max(days.values())
+    leaders = [d for d, n in days.items() if n == top]
+    return leaders[0] if len(leaders) == 1 else None
 
 
 def hole_tee_pin(cur, rid, geo, hole, sid):

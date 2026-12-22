@@ -1,4 +1,5 @@
-"""The live turn from GSPro's event stream (feed.py), on a real fixture round reopened part-way through.
+"""The live turn from GSPro's event stream (feed.py), and the club and screen events (events.live_readings), on a
+real fixture round reopened part-way through.
 
 Needs bay-capture beside this repo.
 """
@@ -6,6 +7,7 @@ import json
 import shutil
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 from tests.support import SIBLING, connect, run_fixtures
@@ -35,7 +37,7 @@ def tearDownModule():
         shutil.rmtree(TMP, ignore_errors=True)
 
 
-class LiveTurn(unittest.TestCase):
+class RoundInPlay(unittest.TestCase):
     def setUp(self):
         d = Path(tempfile.mkdtemp(dir=TMP))
         shutil.copy(DB, d / "t.sqlite")
@@ -52,6 +54,8 @@ class LiveTurn(unittest.TestCase):
         self.names = {r["player_index"]: r["name"] for r in c.execute("SELECT player_index, name FROM round_players")}
         self.uid = c.execute("SELECT uid FROM uid_index WHERE kind='round'").fetchone()[0]
 
+
+class LiveTurn(RoundInPlay):
     def raw(self, kind="msg"):
         return self.conn.execute("INSERT INTO raw_streamer_events (kind, payload, received_at) VALUES (?, '{}', '')",
                                  (kind,)).lastrowid
@@ -156,6 +160,102 @@ class LiveTurn(unittest.TestCase):
         self.assertEqual((t["player"], t["penalty"], t["shot_number"]), (who, None, 4))
         cleared = self.conn.execute("SELECT data FROM context_events WHERE kind='penalty.cleared'").fetchall()
         self.assertEqual(json.loads(cleared[0][0])["cleared_stroke"], 4)
+
+
+T0 = 1_800_000_000.0
+
+
+def iso(t):
+    return datetime.fromtimestamp(t, timezone.utc).isoformat()
+
+
+class LiveReadings(RoundInPlay):
+    """club.changed and screen.changed, from the projector's live_state, for the round in play."""
+
+    def setUp(self):
+        super().setUp()
+        self.conn.execute("DELETE FROM live_state")
+        self.conn.commit()
+        derive.refresh(self.conn)       # the round's own events first, as the service has them
+
+    def store(self, key, value):
+        self.conn.execute("INSERT OR REPLACE INTO live_state (key, value, updated_at) VALUES (?,?,'')",
+                          (key, json.dumps(value)))
+        self.conn.commit()
+
+    def club(self, code, name, at):
+        self.store("club", {"code": code, "name": name, "set_at": iso(at)})
+
+    def wind(self, speed, at, status="ok", expires=None):
+        self.store("wind", {"status": status, "read_at": iso(at), "value_at": iso(at),
+                            "expires_at": expires and iso(expires),
+                            "values": {"wind_speed": speed, "wind_unit": "mph", "wind_dir_deg": 90}})
+
+    def lie(self, up, right, at):
+        self.store("lie", {"status": "ok", "read_at": iso(at), "value_at": iso(at), "expires_at": None,
+                           "source": "screen", "values": {"up_deg": up, "right_deg": right}})
+
+    def said(self, kind):
+        return [(r[0], json.loads(r[1])) for r in self.conn.execute(
+            "SELECT at, data FROM context_events WHERE kind=? AND round_uid=? ORDER BY seq", (kind, self.uid))]
+
+    def test_a_club_change_is_said_once(self):
+        self.club("DR", "Driver", T0)
+        derive.refresh(self.conn)
+        self.club("DR", "Driver", T0 + 30)      # GSPro says the same club again: no news
+        derive.refresh(self.conn)
+        self.club("I7", "7 Iron", T0 + 60)
+        derive.refresh(self.conn)
+        derive.refresh(self.conn)
+        self.assertEqual(self.said("club.changed"), [
+            (T0, {"code": "DR", "name": "Driver", "set_at": T0}),
+            (T0 + 60, {"code": "I7", "name": "7 Iron", "set_at": T0 + 60})])
+
+    def test_back_to_an_earlier_club_is_a_change(self):
+        for i, code in enumerate(("DR", "I7", "DR")):
+            self.club(code, code, T0 + i)
+            events.live_readings(self.conn, now=T0 + 10)
+        self.assertEqual([d["code"] for _, d in self.said("club.changed")], ["DR", "I7", "DR"])
+
+    def test_the_screen_is_said_when_what_is_drawn_changes(self):
+        self.lie(2.5, -1.0, T0)
+        self.wind(9, T0 + 1)
+        events.live_readings(self.conn, now=T0 + 2)
+        self.wind(9, T0 + 3, status="moving", expires=T0 + 20)     # panel moving, same numbers: nothing
+        events.live_readings(self.conn, now=T0 + 4)
+        self.wind(12, T0 + 5)
+        events.live_readings(self.conn, now=T0 + 6)
+        got = self.said("screen.changed")
+        self.assertEqual(got[0], (T0 + 1, {"lie": {"up_deg": 2.5, "right_deg": -1.0},
+                                           "wind": {"speed": 9, "unit": "mph", "direction_deg": 90}}))
+        self.assertEqual(len(got), 2)
+        self.assertEqual(got[1][0], T0 + 5)     # only the wind moved: its time
+        self.assertEqual(got[1][1]["wind"]["speed"], 12)
+        self.assertEqual(got[1][1]["lie"], got[0][1]["lie"])
+
+    def test_a_carried_reading_going_away_is_news(self):
+        self.wind(9, T0, status="moving", expires=T0 + 20)
+        events.live_readings(self.conn, now=T0 + 1)
+        events.live_readings(self.conn, now=T0 + 19)
+        events.live_readings(self.conn, now=T0 + 21)
+        events.live_readings(self.conn, now=T0 + 40)
+        got = self.said("screen.changed")
+        self.assertEqual([d["wind"]["speed"] for _, d in got], [9, None])
+        self.assertEqual((got[1][0], got[1][1]["lie"]), (T0 + 20, None))
+
+    def test_nothing_without_a_round_in_play(self):
+        self.club("DR", "Driver", T0)
+        self.lie(1.0, 0.0, T0)
+        self.conn.execute("UPDATE rounds SET ended_at = '2026-09-27T17:51:38+00:00'")
+        self.conn.commit()
+        derive.refresh(self.conn)
+        self.assertEqual((self.said("club.changed"), self.said("screen.changed")), ([], []))
+
+    def test_an_older_database_without_live_state_is_fine(self):
+        self.conn.execute("DROP TABLE live_state")
+        self.conn.commit()
+        self.assertEqual(events.live_readings(self.conn), 0)
+        derive.refresh(self.conn)
 
 
 if __name__ == "__main__":
