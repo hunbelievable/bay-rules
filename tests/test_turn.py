@@ -231,6 +231,43 @@ class Pieces(unittest.TestCase):
             self.assertIsNone(n["distance_m"])
         conn.close()
 
+    def rotation_db(self, style, saved, players=(0, 1)):
+        """A round that started 2026-03-01 with the given shot order on hole 1."""
+        conn = sqlite3.connect(":memory:")
+        conn.executescript("""
+            CREATE TABLE rounds (round_id INTEGER, ended_at TEXT);
+            CREATE TABLE round_teams (round_id INTEGER, player INTEGER, team INTEGER);
+            CREATE TABLE shots (id INTEGER PRIMARY KEY, round_id INTEGER, player INTEGER, hole INTEGER,
+                                fired_at TEXT, launch_speed REAL);
+            CREATE TABLE gspro_settings (rotation_style INTEGER, file_mtime TEXT);
+            INSERT INTO rounds VALUES (1, NULL);""")
+        for p in players:
+            conn.execute("INSERT INTO shots (round_id, player, hole, fired_at, launch_speed) "
+                         "VALUES (1, ?, 1, '2026-03-01T12:00:00+00:00', 100)", (p,))
+        if style is not None:
+            conn.execute("INSERT INTO gspro_settings VALUES (?, ?)", (style, saved))
+        return conn.cursor()
+
+    def test_a_setting_saved_weeks_ago_still_says_how_the_round_rotates(self):
+        # GSPro rewrites the file unchanged, so no newer snapshot exists: nobody has hit twice yet
+        old = "2026-02-01T00:00:00+00:00"
+        self.assertEqual(turn.rotation_of(self.rotation_db(0, old), 1), "classic")
+        self.assertEqual(turn.rotation_of(self.rotation_db(2, old), 1), "putt_out")
+        self.assertEqual(turn.rotation_of(self.rotation_db(1, old), 1), "play_out")
+
+    def test_before_the_first_shot_the_setting_says_how_the_round_rotates(self):
+        # or a Classic round reads as play out until somebody hits
+        old = "2026-02-01T00:00:00+00:00"
+        self.assertEqual(turn.rotation_of(self.rotation_db(0, old, players=()), 1), "classic")
+        self.assertEqual(turn.rotation_of(self.rotation_db(2, old, players=()), 1), "putt_out")
+        self.assertEqual(turn.rotation_of(self.rotation_db(1, old, players=()), 1), "play_out")
+        self.assertEqual(turn.rotation_of(self.rotation_db(None, old, players=()), 1), "play_out")   # nothing known
+
+    def test_play_overrides_an_old_play_out_setting_but_not_a_fresh_one(self):
+        hit_again = (0, 1, 0)
+        self.assertEqual(turn.rotation_of(self.rotation_db(1, "2026-02-01T00:00:00+00:00", hit_again), 1), "classic")
+        self.assertEqual(turn.rotation_of(self.rotation_db(1, "2026-03-01T11:00:00+00:00", hit_again), 1), "play_out")
+
     def test_honors_keep_ties_in_their_previous_order(self):
         class Cur:      # two earlier holes: B beats A on the first, they tie on the second
             def __init__(self):
@@ -243,6 +280,78 @@ class Pieces(unittest.TestCase):
 
         order = turn.honors_order(Cur(), 1, 3, [0, 1, 2], 99)
         self.assertEqual(order, [1, 0, 2])          # 1 won hole 1; tied hole 2 keeps that order
+
+
+class PinDay(unittest.TestCase):
+    """A lone shot can fit two pins a few metres apart equally well, and the first listed (Thursday) used to win
+    the tie. No answer until the pins tell the days apart."""
+
+    # One green's four pins, a few metres apart
+    PINS = [{"day": "Thursday", "x": 346.43, "z": 688.55}, {"day": "Friday", "x": 342.74, "z": 687.89},
+            {"day": "Saturday", "x": 343.72, "z": 693.13}, {"day": "Sunday", "x": 339.88, "z": 687.44}]
+
+    @staticmethod
+    def dist(pin, x, z):
+        import math
+        return math.hypot(x - pin["x"], z - pin["z"])
+
+    def between(self):
+        """A ball 40 m out on the perpendicular bisector of the Thursday and Sunday pins."""
+        import math
+        t, s = self.PINS[0], self.PINS[3]
+        dx, dz = t["x"] - s["x"], t["z"] - s["z"]
+        n = math.hypot(dx, dz)
+        return (t["x"] + s["x"]) / 2 + 40.0 * (-dz / n), (t["z"] + s["z"]) / 2 + 40.0 * (dx / n)
+
+    def test_one_shot_equidistant_from_two_pins_names_no_day(self):
+        # a ball on the perpendicular bisector of Thursday and Sunday is the same distance from both
+        x, z = self.between()
+        d = self.dist(self.PINS[3], x, z)
+        self.assertAlmostEqual(d, self.dist(self.PINS[0], x, z), places=6)
+        self.assertIsNone(turn.find_active_pin(self.PINS, [(x, z, d)]))
+
+    def test_a_second_shot_tells_the_days_apart(self):
+        s = self.PINS[3]
+        pts = [(300.0, 640.0, self.dist(s, 300.0, 640.0)), (360.0, 650.0, self.dist(s, 360.0, 650.0))]
+        self.assertEqual(turn.find_active_pin(self.PINS, pts)["day"], "Sunday")
+
+    def test_a_lone_shot_that_fits_one_pin_still_names_it(self):
+        s = self.PINS[3]
+        self.assertEqual(turn.find_active_pin(self.PINS, [(300.0, 640.0, self.dist(s, 300.0, 640.0))])["day"], "Sunday")
+
+    def test_no_shot_no_pin(self):
+        self.assertIsNone(turn.find_active_pin(self.PINS, []))
+
+    def _round(self, shots):
+        work = sqlite3.connect(":memory:")
+        work.row_factory = sqlite3.Row
+        work.execute("CREATE TABLE shots (id INTEGER PRIMARY KEY, round_id INT, hole INT, x REAL, z REAL, "
+                     "distance_to_pin REAL, holed INT)")
+        for i, (hole, x, z, d) in enumerate(shots, 1):
+            work.execute("INSERT INTO shots VALUES (?,?,?,?,?,?,0)", (i, 1, hole, x, z, d))
+        return work, work.cursor()
+
+    def test_the_round_has_no_day_until_a_hole_tells_it(self):
+        s = self.PINS[3]
+        x, z = self.between()
+        geo = {"pins": {1: self.PINS}}
+        work, cur = self._round([(1, x, z, self.dist(s, x, z))])
+        self.assertIsNone(turn.pin_day(cur, 1, geo, 1))             # H1 after one shot: not Thursday, not anything
+        # a later hole, one shot that fits only Sunday's pin there, settles the whole round
+        pins2 = [{"day": d, "x": 200.0 + 6 * i, "z": 300.0 + 3 * i} for i, d in
+                 enumerate(("Thursday", "Friday", "Saturday", "Sunday"))]
+        geo = {"pins": {1: self.PINS, 2: pins2}}
+        work.execute("INSERT INTO shots VALUES (2, 1, 2, 180.0, 250.0, ?, 0)",
+                     (self.dist(pins2[3], 180.0, 250.0),))
+        self.assertEqual(turn.pin_day(work.cursor(), 1, geo, 2), "Sunday")
+        work.close()
+
+    def test_holes_that_disagree_evenly_name_no_day(self):
+        geo = {"pins": {1: self.PINS, 2: self.PINS}}
+        work, cur = self._round([(1, 300.0, 640.0, self.dist(self.PINS[0], 300.0, 640.0)),
+                                 (2, 300.0, 640.0, self.dist(self.PINS[3], 300.0, 640.0))])
+        self.assertIsNone(turn.pin_day(cur, 1, geo, 2))
+        work.close()
 
 
 if __name__ == "__main__":

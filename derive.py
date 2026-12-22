@@ -265,12 +265,17 @@ DERIVED = ("context_scorecard", "context_totals", "context_skins", "context_hole
 #   5 the turn takes par from the course version when the round has no holes of its own
 #   6 where each shot came to rest is stored
 #   7 handicap strokes (pops) and net scores are stored
+#  10 the rotation style comes from the latest settings snapshot however old it is (the 6-hour limit
+#     made Classic rounds read as play out until somebody had hit twice)
 #  11 a round reads GSPro's shot records only up to names.records_end, not every later one on its course
+#  12 GSPro's surface 12 is the semi rough, not the fringe
 #  13 the live turn's player, hole and stroke come from GSPro's event stream while it can be relied on
 #     (feed.py), and an open penalty there makes the penalized player the one up; turn.changed is
 #     corrected when a later answer differs; penalty events from the stream
+#  14 pin_day is None until the pins tell the days apart (a tie went to Thursday)
+#  15 before a round's first shot the rotation style is the settings snapshot's too (it read play out until then)
 # (Numbers missing here were never released.)
-RULES_VERSION = 13
+RULES_VERSION = 15
 
 
 def _migrate(conn):
