@@ -512,11 +512,14 @@ def refresh(conn, force=False, only=None):
         tn = None if ended else turn.live(cur, rid, card)      # nobody is up once the round has ended
         if not ended:
             tn = feed.apply(cur, rid, card, tn, feed.live(cur, rid, facts))
+        lies = turn.resting_lies(cur, rid)
         _write(conn, uid, card, stats.compute(cur, rid, card), tn, pace.compute(cur, rid, card["players"]),
-               course_facts(cur, rid), turn.resting_lies(cur, rid), handicap.compute(cur, rid, card), sig)
-        events.for_round(conn, rid, uid, card, tn, feed.penalties(cur, rid))
+               course_facts(cur, rid), lies, handicap.compute(cur, rid, card), sig)
+        events.for_round(conn, rid, uid, card, tn, feed.penalties(cur, rid), lies)
         conn.commit()
         done += 1
+    if events.live_readings(conn):      # club and screen readings: every pass, no signature can see them
+        conn.commit()
 
     live = {uid for _, uid in rounds}
     gone = [u for u in stored if u not in live]

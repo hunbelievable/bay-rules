@@ -122,6 +122,41 @@ class Events(unittest.TestCase):
         self.assertEqual(len(shot["round_uid"]), 36)
         conn.close()
 
+    def test_a_resting_surface_is_said_once_it_is_known(self):
+        conn = connect(self.fresh("two_player_nine"))
+        conn.execute("UPDATE rounds SET ended_at = NULL")
+        conn.commit()
+        derive.refresh(conn)
+        rid, uid = conn.execute("SELECT r.round_id, u.uid FROM rounds r JOIN uid_index u "
+                                "ON u.kind='round' AND u.row_id=r.round_id").fetchone()
+        import turn
+        lies = turn.resting_lies(conn.cursor(), rid)
+        self.assertTrue(lies)                                        # the fixture has GSPro's own records
+        uids = {r[0]: r[1] for r in conn.execute("SELECT row_id, uid FROM uid_index WHERE kind='shot'")}
+        rested = {d["shot_id"]: d["resting_surface"] for d in
+                  (json.loads(e["data"]) for e in self.log(conn) if e["kind"] == "shot.rested")}
+        self.assertEqual(rested, {uids[sid]: v for sid, v in lies.items()})
+        # a surface that arrives later: said once, by shot.rested alone
+        conn.execute("DELETE FROM context_events WHERE kind='shot.rested'")
+        card = scorecard.compute(conn.cursor(), rid)
+        first = conn.execute("SELECT id FROM shots WHERE round_id=? ORDER BY id LIMIT 1", (rid,)).fetchone()[0]
+        events.for_round(conn, rid, uid, card, None, (), {first: "fairway"})
+        events.for_round(conn, rid, uid, card, None, (), {first: "fairway"})
+        got = [json.loads(e["data"]) for e in self.log(conn) if e["kind"] == "shot.rested"]
+        self.assertEqual([d["resting_surface"] for d in got], ["fairway"])
+        conn.close()
+
+    def test_an_ended_round_gets_no_resting_surface_events(self):
+        conn = connect(self.fresh("two_player_nine"))
+        derive.refresh(conn)                                         # the first pass writes round.ended
+        conn.execute("DELETE FROM context_events WHERE kind = 'shot.rested'")
+        rid, uid = conn.execute("SELECT r.round_id, u.uid FROM rounds r JOIN uid_index u "
+                                "ON u.kind='round' AND u.row_id=r.round_id").fetchone()
+        first = conn.execute("SELECT id FROM shots WHERE round_id=? ORDER BY id LIMIT 1", (rid,)).fetchone()[0]
+        events.for_round(conn, rid, uid, scorecard.compute(conn.cursor(), rid), None, (), {first: "fairway"})
+        self.assertEqual(self.count(conn, "shot.rested"), 0)
+        conn.close()
+
     def test_deriving_again_adds_nothing(self):
         conn = connect(self.fresh("two_player_nine"))
         derive.refresh(conn)
